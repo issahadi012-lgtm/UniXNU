@@ -1,0 +1,176 @@
+name: asteroids iOS 27
+
+# Kernel + payload for the Nothing Phone (3a) on iOS 27.0.1 (24A446), one macOS run. The payload's runtime (Data seed,
+# GPU addon, Wi-Fi/audio/Bluetooth userspace) needs hdiutil, Xcode and codesign, so it runs here; firmware, userdata
+# and the boot image are built on Linux. Outputs are uploaded only AES-encrypted (ARTIFACT_PASSPHRASE): they hold
+# files derived from the IPSW.
+#   openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in asteroids-ios27.tar.gz.enc -pass file:KEYFILE | tar xz
+
+on:
+  workflow_dispatch:
+    inputs:
+      device_ref:
+        description: UniXNU-asteroids ref (your fork)
+        required: true
+        default: asteroids-resync
+      kernel_args:
+        description: Extra kernel boot arguments, space-separated (data-reset=1 for a first install)
+        required: false
+        default: "data-reset=1"
+      runner:
+        description: Hosted runner (macos-26 is arm64; macos-26-intel when the arm64 pool has no capacity)
+        type: choice
+        options:
+          - macos-26
+          - macos-26-intel
+        default: macos-26
+      xcode:
+        description: Xcode version of the macos-26 image
+        required: true
+        default: "26.6"
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  PYTHONUNBUFFERED: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_${{ inputs.xcode }}.app/Contents/Developer
+      DEVICE: ${{ github.workspace }}/device
+      OS_PROFILE: ios-27.0.1-24A446
+      DEFCONFIG: asteroids_ios27_defconfig
+    steps:
+      - name: Check out UniXNU
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out the device repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/UniXNU-asteroids
+          ref: ${{ inputs.device_ref }}
+          path: device
+          submodules: true
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Check the inputs
+        env:
+          ARTIFACT_PASSPHRASE: ${{ secrets.ARTIFACT_PASSPHRASE }}
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          [ -n "$ARTIFACT_PASSPHRASE" ] || { echo "::error::No ARTIFACT_PASSPHRASE secret"; exit 1; }
+          [ -n "$UNIXNU_UNIQUE_CHIP_ID" ] || { echo "::error::No UNIXNU_UNIQUE_CHIP_ID secret"; exit 1; }
+          [ -d "$DEVELOPER_DIR" ] || { echo "::error::Xcode not found at $DEVELOPER_DIR; installed: $(printf '%s ' /Applications/Xcode_*.app)"; exit 1; }
+
+      - name: Install host tools
+        run: |
+          brew install llvm lld mtools dtc
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios
+          sw_vers; uname -m; xcodebuild -version | sed -n 1p; xcrun --sdk iphoneos --show-sdk-version
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Restore the XNU build tree
+        id: xnu-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            out/*/*/*/tree/.cache/xnu-work
+            out/*/*/*/tree/.cache/fakeroot
+            out/*/*/*/tree/.cache/sources
+            out/*/*/*/tree/build/xnu
+            out/*/*/*/tree/build/availability
+            out/*/*/*/xnu-inputs.json
+          key: asteroids-ios27-xnu-${{ runner.arch }}-${{ hashFiles('patches/**', 'kits/NativePrelink/patches/**', 'scripts/build-xnu-4k-baseline.sh', 'scripts/prepare-xnu-source.py', 'feeds.toml') }}-${{ github.run_id }}
+          restore-keys: |
+            asteroids-ios27-xnu-${{ runner.arch }}-${{ hashFiles('patches/**', 'kits/NativePrelink/patches/**', 'scripts/build-xnu-4k-baseline.sh', 'scripts/prepare-xnu-source.py', 'feeds.toml') }}-
+
+      - name: Firmware and pinned sources
+        run: |
+          python3 "$DEVICE/scripts/extract-files.py" --device "$DEVICE"
+          python3 "$DEVICE/scripts/prepare-asteroids-gmu.py" --fetch
+
+      - name: Build kernel and payload
+        id: build
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          KERNEL_ARGS: ${{ inputs.kernel_args }}
+        run: |
+          ./unixnu defconfig "$DEFCONFIG" -D "$DEVICE" --os "$OS_PROFILE"
+          ./unixnu fetch -D "$DEVICE" --os "$OS_PROFILE"
+          args=()
+          for a in $KERNEL_ARGS; do args+=(--kernel-arg "$a"); done
+          ./unixnu build kernel payload -D "$DEVICE" --os "$OS_PROFILE" --init-data "${args[@]}"
+
+      - name: Encrypt the outputs
+        if: always()
+        env:
+          ARTIFACT_PASSPHRASE: ${{ secrets.ARTIFACT_PASSPHRASE }}
+          BUILD: ${{ steps.build.outcome }}
+        run: |
+          work=$(./unixnu status --json -D "$DEVICE" --os "$OS_PROFILE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["output"])')
+          echo "work=$work"
+          mkdir -p "$RUNNER_TEMP/encrypted" "$RUNNER_TEMP/stage"
+          cd "$work"
+          files=()
+          for p in kernel payload/payload.img payload/payload.json runtime/data.dbr runtime/inputs.json runtime/generated.json .config; do
+            [ -e "$p" ] && files+=("$p")
+          done
+          ls -la "${files[@]}" || true
+          if [ "$BUILD" = success ] && [ ${#files[@]} -gt 0 ]; then
+            tar -czf - "${files[@]}" \
+              | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:ARTIFACT_PASSPHRASE \
+                -out "$RUNNER_TEMP/encrypted/asteroids-ios27.tar.gz.enc"
+          fi
+          if [ -d logs ]; then
+            tar -czf - logs | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:ARTIFACT_PASSPHRASE \
+              -out "$RUNNER_TEMP/encrypted/asteroids-ios27-logs.tar.gz.enc"
+          fi
+
+      - name: Upload the outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asteroids-ios27-encrypted
+          path: ${{ runner.temp }}/encrypted/
+          if-no-files-found: warn
+          retention-days: 3
+
+      - name: Save the XNU build tree
+        if: always() && steps.xnu-cache.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            out/*/*/*/tree/.cache/xnu-work
+            out/*/*/*/tree/.cache/fakeroot
+            out/*/*/*/tree/.cache/sources
+            out/*/*/*/tree/build/xnu
+            out/*/*/*/tree/build/availability
+            out/*/*/*/xnu-inputs.json
+          key: asteroids-ios27-xnu-${{ runner.arch }}-${{ hashFiles('patches/**', 'kits/NativePrelink/patches/**', 'scripts/build-xnu-4k-baseline.sh', 'scripts/prepare-xnu-source.py', 'feeds.toml') }}-${{ github.run_id }}
+
+      - name: Remove proprietary inputs
+        if: always()
+        run: |
+          rm -rf out/ipsw out/feeds device/.cache/firmware out/*/*/*/tree/.cache/firmware out/*/*/*/runtime out/*/*/*/payload
